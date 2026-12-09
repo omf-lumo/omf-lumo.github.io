@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Lumo</title>
+<script>
+(function () {
+  var tried = sessionStorage.getItem("lumo-started");
+  if ("serviceWorker" in navigator && !tried) {
+    sessionStorage.setItem("lumo-started", "1");
+    navigator.serviceWorker.register("/sw.js").then(function () { return navigator.serviceWorker.ready; }).then(function () { location.reload(); });
+  } else {
+    sessionStorage.removeItem("lumo-started");
+    document.addEventListener("DOMContentLoaded", function () { document.getElementById("missing").hidden = false; });
+  }
+})();
+</script></head>
+<body><p id="missing" hidden>Lumo has no page here. <a href="/">Open Lumo</a></p></body></html>
