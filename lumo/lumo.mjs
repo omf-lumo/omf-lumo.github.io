@@ -445,6 +445,7 @@ async function update(config) {
   return next;
 }
 function desktopFolder() {
+  if (process.env.LUMO_DESKTOP) return process.env.LUMO_DESKTOP;
   if (MAC) return path2.join(os.homedir(), "Desktop");
   const reg = spawnSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", "/v", "Desktop"], { encoding: "utf8" });
   const match = /Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+)/i.exec(reg.stdout ?? "");
@@ -452,21 +453,41 @@ function desktopFolder() {
   return raw.replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? `%${name}%`);
 }
 function placeShortcut(config, current) {
-  if (MAC) placeMacShortcut(config);
+  if (MAC) placeMacShortcut(config, current);
   else if (process.platform === "win32") placeWindowsShortcut(config, current);
 }
 var wantShortcut = (config) => !(args.includes("--no-shortcut") || config.shortcut && !args.includes("--shortcut"));
-function placeMacShortcut(config) {
+function placeIcon(current, ext) {
+  const from = path2.join(versionDir(current.short), "App", "public", "images", `lumo-icon.${ext}`);
+  if (!fs2.existsSync(from)) return null;
+  const bytes = fs2.readFileSync(from);
+  const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 8);
+  const icon = path2.join(HOME, `lumo-icon-${hash}.${ext}`);
+  if (!fs2.existsSync(icon)) fs2.writeFileSync(icon, bytes);
+  for (const name of fs2.readdirSync(HOME)) {
+    if (/^lumo(-icon-[0-9a-f]{8})?\.(ico|png)$/.test(name) && path2.join(HOME, name) !== icon) fs2.rmSync(path2.join(HOME, name), { force: true });
+  }
+  return { icon, hash };
+}
+function placeMacShortcut(config, current) {
   const command = path2.join(HOME, "Lumo.command");
   fs2.writeFileSync(command, Lumo_default2.replace(/\r\n/g, "\n"), { mode: 493 });
   fs2.chmodSync(command, 493);
-  if (!wantShortcut(config)) return;
   const onDesktop = path2.join(desktopFolder(), "Lumo.command");
+  const placed = placeIcon(current, "png");
+  if (!wantShortcut(config)) {
+    if (placed && config.icon !== placed.hash && fs2.existsSync(onDesktop) && setMacIcon(onDesktop, placed.icon)) {
+      config.icon = placed.hash;
+      writeConfig(config);
+    }
+    return;
+  }
   try {
     fs2.writeFileSync(onDesktop, `#!/bin/bash
 exec "${command}" "$@"
 `, { mode: 493 });
     fs2.chmodSync(onDesktop, 493);
+    if (placed && setMacIcon(onDesktop, placed.icon)) config.icon = placed.hash;
     say("Put Lumo on your desktop: double-click it to open Lumo from now on.");
   } catch {
     say(`Open Lumo from now on with ${command}.`);
@@ -474,21 +495,34 @@ exec "${command}" "$@"
   config.shortcut = true;
   writeConfig(config);
 }
+function setMacIcon(file, png) {
+  const script = 'ObjC.import("AppKit"); const env = $.NSProcessInfo.processInfo.environment; const image = $.NSImage.alloc.initWithContentsOfFile(env.objectForKey("LUMO_ICON")); image.isNil() ? false : $.NSWorkspace.sharedWorkspace.setIconForFileOptions(image, env.objectForKey("LUMO_FILE"), 0)';
+  const done = spawnSync("osascript", ["-l", "JavaScript", "-e", script], { env: { ...process.env, LUMO_ICON: png, LUMO_FILE: file }, encoding: "utf8" });
+  return done.status === 0 && done.stdout.trim() === "true";
+}
+function saveWindowsShortcut(link, target, icon) {
+  const script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LUMO_LINK); $s.TargetPath = $env:LUMO_TARGET; $s.WorkingDirectory = $env:LUMO_DIR; if ($env:LUMO_ICON) { $s.IconLocation = $env:LUMO_ICON }; $s.Description = 'Open Lumo'; $s.Save()";
+  const made = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...process.env, LUMO_LINK: link, LUMO_TARGET: target, LUMO_DIR: HOME, LUMO_ICON: icon ?? "" },
+    encoding: "utf8"
+  });
+  return made.status === 0 && fs2.existsSync(link);
+}
 function placeWindowsShortcut(config, current) {
   const cmd = path2.join(HOME, "Lumo.cmd");
   fs2.writeFileSync(cmd, Lumo_default.replace(/\r?\n/g, "\r\n"));
-  const icon = path2.join(HOME, "lumo.ico");
-  const ico = path2.join(versionDir(current.short), "App", "src", "app", "favicon.ico");
-  if (fs2.existsSync(ico)) fs2.copyFileSync(ico, icon);
-  if (!wantShortcut(config)) return;
+  const placed = placeIcon(current, "ico");
   const desktop = desktopFolder();
   const link = path2.join(desktop, "Lumo.lnk");
-  const script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LUMO_LINK); $s.TargetPath = $env:LUMO_TARGET; $s.WorkingDirectory = $env:LUMO_DIR; $s.IconLocation = $env:LUMO_ICON; $s.Description = 'Open Lumo'; $s.Save()";
-  const made = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    env: { ...process.env, LUMO_LINK: link, LUMO_TARGET: cmd, LUMO_DIR: HOME, LUMO_ICON: icon },
-    encoding: "utf8"
-  });
-  if (made.status === 0 && fs2.existsSync(link)) {
+  if (!wantShortcut(config)) {
+    if (placed && config.icon !== placed.hash && fs2.existsSync(link) && saveWindowsShortcut(link, cmd, placed.icon)) {
+      config.icon = placed.hash;
+      writeConfig(config);
+    }
+    return;
+  }
+  if (saveWindowsShortcut(link, cmd, placed?.icon)) {
+    if (placed) config.icon = placed.hash;
     say("Put a Lumo shortcut on your desktop: open Lumo from it from now on.");
   } else {
     try {
