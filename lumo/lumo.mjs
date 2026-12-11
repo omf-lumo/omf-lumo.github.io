@@ -304,22 +304,25 @@ async function newest(config) {
     return { manifest: manifest2, fetchFile: async (name, target) => fs2.copyFileSync(path2.join(dir, name), target) };
   }
   const key = await ensureKey(config);
-  const latest = await github(key, `/repos/${RELEASES}/releases/latest`);
-  if (latest.status === 0) return null;
-  if (latest.status === 401) {
+  const listed = await github(key, `/repos/${RELEASES}/releases?per_page=30`);
+  if (listed.status === 0) return null;
+  if (listed.status === 401) {
     say("GitHub no longer accepts your key (it may have expired).");
     delete config.key;
     writeConfig(config);
     return newest(config);
   }
-  if (latest.status !== 200) throw new Stop(`GitHub said ${latest.status} when asked for the newest Lumo.`);
+  if (listed.status !== 200) throw new Stop(`GitHub said ${listed.status} when asked for the newest Lumo.`);
   const assetOf = async (release, name) => {
     const asset = release.assets.find((a) => a.name === name);
     if (!asset) throw new Stop(`The newest Lumo is missing ${name}. Try again in a few minutes.`);
     return asset;
   };
   const manifestName = `lumo-${PLATFORM}.json`;
-  if (!latest.body.assets.some((a) => a.name === manifestName)) {
+  const latest = {
+    body: listed.body.filter((r) => !r.draft && !r.prerelease && r.tag_name.startsWith("lumo-") && !r.tag_name.startsWith("lumo-modules-")).sort((a, b) => (b.published_at ?? b.created_at).localeCompare(a.published_at ?? a.created_at)).find((r) => r.assets.some((a) => a.name === manifestName))
+  };
+  if (!latest.body) {
     throw new Stop(`Lumo isn't built for ${PLATFORM_NAMES[PLATFORM] ?? `this kind of computer (${PLATFORM})`} yet. Ask a Super Admin.`);
   }
   const manifestFile = path2.join(HOME, "downloads", manifestName);
