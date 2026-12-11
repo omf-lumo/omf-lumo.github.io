@@ -9,6 +9,27 @@ import { createInterface } from "node:readline/promises";
 import { Readable, Writable } from "node:stream";
 import { pipeline as pipeline2 } from "node:stream/promises";
 
+// src/lib/auth/seal.ts
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+var PURPOSE = "lumo-session-v1";
+var IV_BYTES = 12;
+function keyFrom(secret) {
+  return createHash("sha256").update(`${PURPOSE}:${secret}`).digest();
+}
+function seal(value, secret) {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", keyFrom(secret), iv);
+  cipher.setAAD(Buffer.from(PURPOSE));
+  const body = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
+}
+
+// src/lib/auth/session.ts
+var SESSION_COOKIE = "lumo_session";
+function sealSession(session, secret) {
+  return seal(session, secret);
+}
+
 // scripts/release/archive.mjs
 import fs from "node:fs";
 import path from "node:path";
@@ -372,6 +393,11 @@ async function install({ manifest, fetchFile }) {
   const modules = path2.join(modulesDir(hash), "node_modules");
   junction(modules, path2.join(partial, "App", "node_modules"));
   junction(modules, path2.join(partial, "Singularity", "node_modules"));
+  for (const link of manifest.links ?? []) {
+    const at = path2.join(partial, "App", ...link.at.split("/"));
+    fs2.mkdirSync(path2.dirname(at), { recursive: true });
+    junction(path2.join(modules, ...link.to.split("/")), at);
+  }
   fs2.rmSync(dir, { recursive: true, force: true });
   fs2.renameSync(partial, dir);
   fs2.rmSync(file, { force: true });
@@ -527,7 +553,7 @@ async function start(config, current) {
     await new Promise((r) => setTimeout(r, 500));
   }
   if (args.includes("--check")) {
-    await check(server, url, app);
+    await check(server, url, app, config.sessionSecret);
     delete config.running;
     writeConfig(config);
     return;
@@ -548,12 +574,15 @@ async function start(config, current) {
   writeConfig(config);
   if (exited) say(`Lumo stopped. What it said is in ${path2.join(HOME, "lumo.log")}.`);
 }
-async function check(server, url, app) {
+async function check(server, url, app, secret) {
   const problems = [];
-  for (const page of ["sign-in", "guide"]) {
-    const res = await fetch(`${url}${page}`, { signal: AbortSignal.timeout(6e4) }).catch((err) => ({ status: String(err) }));
-    say(`  /${page}: ${res.status}`);
-    if (res.status !== 200) problems.push(`/${page} answered ${res.status}`);
+  const session = { v: 2, key: `github_pat_${"0".repeat(70)}`, org: "omf-lumo", login: "lumo-check", name: "Lumo Check", role: "designer", expires: Date.now() + 6e5, remember: false };
+  const signedIn = { cookie: `${SESSION_COOKIE}=${sealSession(session, secret)}` };
+  for (const [page, headers2] of [["sign-in", {}], ["guide", {}], ["", signedIn], ["teams", signedIn]]) {
+    const label = `/${page}${headers2 === signedIn ? ", signed in" : ""}`;
+    const res = await fetch(`${url}${page}`, { headers: headers2, redirect: "manual", signal: AbortSignal.timeout(6e4) }).catch((err) => ({ status: String(err) }));
+    say(`  ${label}: ${res.status}`);
+    if (res.status !== 200) problems.push(`${label} answered ${res.status}`);
   }
   const esbuild = spawnSync(process.execPath, ["-e", "require('esbuild').transformSync('const a: number = 1', { loader: 'ts' })"], { cwd: app, encoding: "utf8" });
   say(`  the compiler: ${esbuild.status === 0 ? "runs" : "failed"}`);
