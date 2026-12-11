@@ -14,7 +14,8 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { pipeline } from "node:stream/promises";
-var MAGIC = Buffer.from("LUMOPACK1\n");
+var MAGIC = Buffer.from("LUMOPACK2\n");
+var EXECUTABLE = 1;
 function safeTarget(root, name) {
   const target = path.resolve(root, name);
   const inside = path.relative(root, target);
@@ -28,6 +29,7 @@ async function unpack(file, root, onProgress = () => {
   let state = "magic";
   let nameLength = 0;
   let name = "";
+  let flags = 0;
   let need = 0;
   let written = 0;
   const made = /* @__PURE__ */ new Set();
@@ -38,7 +40,7 @@ async function unpack(file, root, onProgress = () => {
       fs.mkdirSync(dir, { recursive: true });
       made.add(dir);
     }
-    fs.writeFileSync(target, data);
+    fs.writeFileSync(target, data, flags & EXECUTABLE ? { mode: 493 } : void 0);
     written++;
     if (written % 2e3 === 0) onProgress(written);
   }
@@ -75,9 +77,10 @@ async function unpack(file, root, onProgress = () => {
           head = Buffer.alloc(0);
           state = nameLength === 0 ? "end" : "name";
         } else if (state === "name") {
-          if (!fill(nameLength + 4)) break;
+          if (!fill(nameLength + 1 + 4)) break;
           name = head.subarray(0, nameLength).toString("utf8");
-          need = head.readUInt32BE(nameLength);
+          flags = head.readUInt8(nameLength);
+          need = head.readUInt32BE(nameLength + 1);
           head = Buffer.alloc(0);
           if (need === 0) write(Buffer.alloc(0));
           state = need === 0 ? "length" : "data";
@@ -93,43 +96,89 @@ async function unpack(file, root, onProgress = () => {
 }
 
 // scripts/release/Lumo.cmd
-var Lumo_default = `@echo off
-rem Lumo: double-click to open Lumo on this computer.
-rem Downloads the newest launcher from the Lumo Guide's site and runs it with Node.js.
-setlocal
-title Lumo
-set "LUMO_HOME=%LOCALAPPDATA%\\Lumo"
-if not exist "%LUMO_HOME%" mkdir "%LUMO_HOME%"
+var Lumo_default = `@echo off\r
+rem Lumo: double-click to open Lumo on this computer.\r
+rem Downloads the newest launcher from the Lumo Guide's site and runs it with Node.js.\r
+setlocal\r
+title Lumo\r
+set "LUMO_HOME=%LOCALAPPDATA%\\Lumo"\r
+if not exist "%LUMO_HOME%" mkdir "%LUMO_HOME%"\r
+\r
+where node >nul 2>nul\r
+if errorlevel 1 (\r
+  echo Lumo needs Node.js. Request it in ServiceNow, from your Okta dashboard, choosing Windows. Then open Lumo again.\r
+  echo.\r
+  pause\r
+  exit /b 1\r
+)\r
+\r
+rem The newest launcher; the last one downloaded if the site can't be reached\r
+curl.exe -fsSL --max-time 30 -o "%LUMO_HOME%\\lumo.mjs.download" "https://omf-lumo.github.io/lumo/lumo.mjs"\r
+if not errorlevel 1 move /y "%LUMO_HOME%\\lumo.mjs.download" "%LUMO_HOME%\\lumo.mjs" >nul\r
+if exist "%LUMO_HOME%\\lumo.mjs.download" del "%LUMO_HOME%\\lumo.mjs.download"\r
+if not exist "%LUMO_HOME%\\lumo.mjs" (\r
+  echo Lumo couldn't download its launcher. Check your connection, then open Lumo again.\r
+  echo.\r
+  pause\r
+  exit /b 1\r
+)\r
+\r
+rem Trust the certificates Windows trusts, as OneMain's network needs, where this Node can\r
+set "LUMO_FLAGS="\r
+node --use-system-ca -e "" >nul 2>nul && set "LUMO_FLAGS=--use-system-ca"\r
+if defined HTTPS_PROXY node --use-env-proxy -e "" >nul 2>nul && set "LUMO_FLAGS=%LUMO_FLAGS% --use-env-proxy"\r
+\r
+node %LUMO_FLAGS% "%LUMO_HOME%\\lumo.mjs" %*\r
+if errorlevel 1 (\r
+  echo.\r
+  pause\r
+)\r
+`;
 
-where node >nul 2>nul
-if errorlevel 1 (
-  echo Lumo needs Node.js. Install it from OMF Self Service, then open Lumo again.
-  echo.
-  pause
-  exit /b 1
-)
+// scripts/release/Lumo.command
+var Lumo_default2 = `#!/bin/bash
+# Lumo: double-click to open Lumo on this Mac. It opens in Terminal.
+# Downloads the newest launcher from the Lumo Guide's site and runs it with Node.js.
+export LUMO_HOME="$HOME/Library/Application Support/Lumo"
+mkdir -p "$LUMO_HOME"
+printf '\\033]0;Lumo\\007'
 
-rem The newest launcher; the last one downloaded if the site can't be reached
-curl.exe -fsSL --max-time 30 -o "%LUMO_HOME%\\lumo.mjs.download" "https://omf-lumo.github.io/lumo/lumo.mjs"
-if not errorlevel 1 move /y "%LUMO_HOME%\\lumo.mjs.download" "%LUMO_HOME%\\lumo.mjs" >nul
-if exist "%LUMO_HOME%\\lumo.mjs.download" del "%LUMO_HOME%\\lumo.mjs.download"
-if not exist "%LUMO_HOME%\\lumo.mjs" (
-  echo Lumo couldn't download its launcher. Check your connection, then open Lumo again.
-  echo.
-  pause
-  exit /b 1
-)
+finish() {
+  echo
+  read -r -p "Press Return to close this window. "
+  exit 1
+}
 
-rem Trust the certificates Windows trusts, as OneMain's network needs, where this Node can
-set "LUMO_FLAGS="
-node --use-system-ca -e "" >nul 2>nul && set "LUMO_FLAGS=--use-system-ca"
-if defined HTTPS_PROXY node --use-env-proxy -e "" >nul 2>nul && set "LUMO_FLAGS=%LUMO_FLAGS% --use-env-proxy"
+# Opened from the desktop, Terminal may not have the PATH a login gives
+NODE="$(command -v node)"
+for candidate in /usr/local/bin/node /opt/homebrew/bin/node; do
+  if [ -z "$NODE" ] && [ -x "$candidate" ]; then NODE="$candidate"; fi
+done
+if [ -z "$NODE" ]; then
+  echo "Lumo needs Node.js. Request it in ServiceNow, from your Okta dashboard, choosing Mac. Then open Lumo again."
+  finish
+fi
 
-node %LUMO_FLAGS% "%LUMO_HOME%\\lumo.mjs" %*
-if errorlevel 1 (
-  echo.
-  pause
-)
+# The newest launcher; the last one downloaded if the site can't be reached
+if curl -fsSL --max-time 30 -o "$LUMO_HOME/lumo.mjs.download" "https://omf-lumo.github.io/lumo/lumo.mjs"; then
+  mv -f "$LUMO_HOME/lumo.mjs.download" "$LUMO_HOME/lumo.mjs"
+else
+  rm -f "$LUMO_HOME/lumo.mjs.download"
+fi
+if [ ! -f "$LUMO_HOME/lumo.mjs" ]; then
+  echo "Lumo couldn't download its launcher. Check your connection, then open Lumo again."
+  finish
+fi
+
+# Trust the certificates the Mac trusts, as OneMain's network needs, where this Node can
+FLAGS=""
+"$NODE" --use-system-ca -e "" >/dev/null 2>&1 && FLAGS="--use-system-ca"
+if [ -n "$HTTPS_PROXY$https_proxy" ]; then
+  "$NODE" --use-env-proxy -e "" >/dev/null 2>&1 && FLAGS="$FLAGS --use-env-proxy"
+fi
+
+# shellcheck disable=SC2086
+"$NODE" $FLAGS "$LUMO_HOME/lumo.mjs" "$@" || finish
 `;
 
 // scripts/release/launcher.mjs
@@ -137,7 +186,10 @@ var ORG = "omf-lumo";
 var RELEASES = `${ORG}/design-system`;
 var API = "https://api.github.com";
 var FIRST_PORT = 3300;
-var HOME = process.env.LUMO_HOME || path2.join(process.env.LOCALAPPDATA || path2.join(os.homedir(), "AppData", "Local"), "Lumo");
+var PLATFORM = `${process.platform}-${process.arch}`;
+var PLATFORM_NAMES = { "win32-x64": "Windows", "darwin-arm64": "a Mac with Apple silicon", "darwin-x64": "a Mac with an Intel chip" };
+var MAC = process.platform === "darwin";
+var HOME = process.env.LUMO_HOME || (MAC ? path2.join(os.homedir(), "Library", "Application Support", "Lumo") : path2.join(process.env.LOCALAPPDATA || path2.join(os.homedir(), "AppData", "Local"), "Lumo"));
 var CONFIG = path2.join(HOME, "config.json");
 var KEY_HELP = "https://omf-lumo.github.io/guide";
 var args = process.argv.slice(2);
@@ -248,7 +300,7 @@ async function newest(config) {
   const from = option("--from");
   if (from !== null) {
     const dir = path2.resolve(from);
-    const manifest2 = JSON.parse(fs2.readFileSync(path2.join(dir, "lumo.json"), "utf8"));
+    const manifest2 = JSON.parse(fs2.readFileSync(path2.join(dir, `lumo-${PLATFORM}.json`), "utf8"));
     return { manifest: manifest2, fetchFile: async (name, target) => fs2.copyFileSync(path2.join(dir, name), target) };
   }
   const key = await ensureKey(config);
@@ -266,8 +318,12 @@ async function newest(config) {
     if (!asset) throw new Stop(`The newest Lumo is missing ${name}. Try again in a few minutes.`);
     return asset;
   };
-  const manifestFile = path2.join(HOME, "downloads", "lumo.json");
-  await download(key, await assetOf(latest.body, "lumo.json"), manifestFile, "Checking for a new Lumo");
+  const manifestName = `lumo-${PLATFORM}.json`;
+  if (!latest.body.assets.some((a) => a.name === manifestName)) {
+    throw new Stop(`Lumo isn't built for ${PLATFORM_NAMES[PLATFORM] ?? `this kind of computer (${PLATFORM})`} yet. Ask a Super Admin.`);
+  }
+  const manifestFile = path2.join(HOME, "downloads", manifestName);
+  await download(key, await assetOf(latest.body, manifestName), manifestFile, "Checking for a new Lumo");
   const manifest = JSON.parse(fs2.readFileSync(manifestFile, "utf8"));
   return {
     manifest,
@@ -349,7 +405,7 @@ async function update(config) {
     return have;
   }
   const { manifest } = found;
-  if (manifest.platform !== `${process.platform}-${process.arch}`) throw new Stop(`This Lumo is built for ${manifest.platform}, and this computer is ${process.platform}-${process.arch}.`);
+  if (manifest.platform !== PLATFORM) throw new Stop(`This Lumo is built for ${manifest.platform}, and this computer is ${PLATFORM}.`);
   if (have && have.version === manifest.version) return have;
   const next = await install(found);
   config.previous = have && have.short !== next.short ? have : config.previous;
@@ -360,19 +416,42 @@ async function update(config) {
   return next;
 }
 function desktopFolder() {
+  if (MAC) return path2.join(os.homedir(), "Desktop");
   const reg = spawnSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", "/v", "Desktop"], { encoding: "utf8" });
   const match = /Desktop\s+REG_(?:EXPAND_)?SZ\s+(.+)/i.exec(reg.stdout ?? "");
   const raw = match ? match[1].trim() : path2.join(os.homedir(), "Desktop");
   return raw.replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? `%${name}%`);
 }
 function placeShortcut(config, current) {
-  if (process.platform !== "win32") return;
+  if (MAC) placeMacShortcut(config);
+  else if (process.platform === "win32") placeWindowsShortcut(config, current);
+}
+var wantShortcut = (config) => !(args.includes("--no-shortcut") || config.shortcut && !args.includes("--shortcut"));
+function placeMacShortcut(config) {
+  const command = path2.join(HOME, "Lumo.command");
+  fs2.writeFileSync(command, Lumo_default2.replace(/\r\n/g, "\n"), { mode: 493 });
+  fs2.chmodSync(command, 493);
+  if (!wantShortcut(config)) return;
+  const onDesktop = path2.join(desktopFolder(), "Lumo.command");
+  try {
+    fs2.writeFileSync(onDesktop, `#!/bin/bash
+exec "${command}" "$@"
+`, { mode: 493 });
+    fs2.chmodSync(onDesktop, 493);
+    say("Put Lumo on your desktop: double-click it to open Lumo from now on.");
+  } catch {
+    say(`Open Lumo from now on with ${command}.`);
+  }
+  config.shortcut = true;
+  writeConfig(config);
+}
+function placeWindowsShortcut(config, current) {
   const cmd = path2.join(HOME, "Lumo.cmd");
   fs2.writeFileSync(cmd, Lumo_default.replace(/\r?\n/g, "\r\n"));
   const icon = path2.join(HOME, "lumo.ico");
   const ico = path2.join(versionDir(current.short), "App", "src", "app", "favicon.ico");
   if (fs2.existsSync(ico)) fs2.copyFileSync(ico, icon);
-  if (args.includes("--no-shortcut") || config.shortcut && !args.includes("--shortcut")) return;
+  if (!wantShortcut(config)) return;
   const desktop = desktopFolder();
   const link = path2.join(desktop, "Lumo.lnk");
   const script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LUMO_LINK); $s.TargetPath = $env:LUMO_TARGET; $s.WorkingDirectory = $env:LUMO_DIR; $s.IconLocation = $env:LUMO_ICON; $s.Description = 'Open Lumo'; $s.Save()";
@@ -444,6 +523,12 @@ async function start(config, current) {
     if (Date.now() - started > 9e4) throw new Stop(`Lumo didn't start within a minute and a half. What it said is in ${path2.join(HOME, "lumo.log")}.`);
     await new Promise((r) => setTimeout(r, 500));
   }
+  if (args.includes("--check")) {
+    await check(server, url, app);
+    delete config.running;
+    writeConfig(config);
+    return;
+  }
   openBrowser(url);
   say("");
   say(`Lumo is open at ${url}`);
@@ -454,10 +539,26 @@ async function start(config, current) {
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
   await new Promise((resolve) => server.once("exit", resolve));
   delete config.running;
   writeConfig(config);
   if (exited) say(`Lumo stopped. What it said is in ${path2.join(HOME, "lumo.log")}.`);
+}
+async function check(server, url, app) {
+  const problems = [];
+  for (const page of ["sign-in", "guide"]) {
+    const res = await fetch(`${url}${page}`, { signal: AbortSignal.timeout(6e4) }).catch((err) => ({ status: String(err) }));
+    say(`  /${page}: ${res.status}`);
+    if (res.status !== 200) problems.push(`/${page} answered ${res.status}`);
+  }
+  const esbuild = spawnSync(process.execPath, ["-e", "require('esbuild').transformSync('const a: number = 1', { loader: 'ts' })"], { cwd: app, encoding: "utf8" });
+  say(`  the compiler: ${esbuild.status === 0 ? "runs" : "failed"}`);
+  if (esbuild.status !== 0) problems.push(`the compiler failed: ${(esbuild.stderr || esbuild.error?.message || "").trim().slice(0, 500)}`);
+  server.kill();
+  await new Promise((resolve) => server.exitCode === null ? server.once("exit", resolve) : resolve());
+  if (problems.length) throw new Stop(`Lumo failed its check: ${problems.join("; ")}. What it said is in ${path2.join(HOME, "lumo.log")}.`);
+  say("Lumo passed its check.");
 }
 async function main() {
   say("Lumo");
