@@ -204,7 +204,7 @@ fi
 
 // scripts/release/launcher.mjs
 var ORG = "omf-lumo";
-var RELEASES = `${ORG}/design-system`;
+var RELEASES = `${ORG}/launcher-design-system`;
 var API = "https://api.github.com";
 var FIRST_PORT = 3300;
 var PLATFORM = `${process.platform}-${process.arch}`;
